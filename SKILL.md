@@ -11,46 +11,52 @@ Deterministic character → voice actor → notable-roles lookups backed by MAL 
 so answers come from a real API instead of model memory.
 
 ## Tooling
-`bin/va_lookup.py` (Python 3 stdlib only, no deps). Three data sources, no API keys:
+`bin/va_lookup.py` (Python 3 stdlib only, no deps). One data source, no API keys:
+**MyAnimeList HTML scraping** (`myanimelist.net`):
 
-- **AniList GraphQL** (`https://graphql.anilist.co`) — the primary VA data source:
-  character search (paginated) with per-media `voiceActors(language: JAPANESE)`
-  edges, and Staff queries for notable roles (matched by AniList id, `idMal`
-  for anime links).
-- **MyAnimeList HTML** (`myanimelist.net`) — automatic fallback when AniList is
-  unreachable (it 403s this network at times). Character search →
-  character page (Animeography + Voice Actors table) → people page
-  (Voice Acting Roles table). Keyless, fully parseable, and MAL is the link
-  target anyway. The JSON output carries `"source": "mal-scrape"` when the
-  fallback was used; roles come in MAL's (recency) order rather than by
-  favourites.
-- **MyAnimeList people search** (`myanimelist.net/people.php`) — resolves each
-  VA to a stable `myanimelist.net/people/{id}` link (MAL 303-redirects on exact
-  matches; otherwise the first search result is parsed).
+- Character search: `character.php?q=<name>&cat=character` → character page
+  (Animeography for the `--anime` hint check + Voice Actors table with
+  language labels) → people page ("Voice Acting Roles" table).
+- Person search: MAL's autocomplete endpoint
+  `search/prefix.json?type=person&keyword=...` (people.php search misbehaves
+  for some queries — all-caps "KENN" returns an empty 200 — so it is only
+  the fallback; it 303-redirects on an exact match).
+- Anime search: `search/prefix.json?type=anime&keyword=...` → anime
+  `/characters` page (full cast with roles + VAs). MAL intermittently serves
+  the main anime page's HTML at that URL instead; the script retries once,
+  then parses the main page's "Characters & Voice Actors" section (top cast
+  only) as a degraded fallback.
+- MAL titles are romaji only: the script resolves `--anime` hints through the
+  anime search and maps English known-anime titles to romaji
+  (`KNOWN_TITLE_ALIASES` in the script), so matching still works.
+- Output JSON carries `"source": "mal-scrape"`. Roles come in MAL's recency
+  order, one entry per character — except roles from the user's known anime
+  (local `config.json`) are sorted first, by that list's priority.
 
 - Character mode: `bin/va_lookup.py character "Gyari" [--anime "Iruma-kun"] [--lang Japanese] [--roles 8]`
-  - Searches AniList characters (paginated, up to 3 pages), picks the exact name
-    match (or uses `--anime` to disambiguate), reads the Japanese voiceActors
-    edges, attaches each VA's notable roles + MAL people link.
-  - If `--anime` is given but the character search finds no match in that
-    anime, it falls back to an anime-first scan of the full cast before
-    giving up — this catches characters missing from AniList's character
-    search index. It never falls back to a different anime's character.
+  - Searches MAL characters, picks the exact name match (or uses `--anime`
+    to disambiguate), reads the Japanese voiceActors from the Voice Actors
+    table, attaches each VA's notable roles + MAL people link.
+  - If `--anime` is given but no candidate appears in that anime, it errors
+    out — it never falls back to a different anime's character (that once
+    returned Akame ga Kill!'s Susanoo for a Kusunoki question).
 - Anime mode: `bin/va_lookup.py anime "Kusunoki's Garden of Gods" [--character "Tsumugi"] [--role MAIN|SUPPORTING|BACKGROUND] [--limit 20]`
   - Resolves the anime, then lists its cast (role-sorted) with Japanese VAs,
     MAL people links, and notable roles. Use when the user asks about a
     show's cast, or when character mode can't find someone.
 - Person mode: `bin/va_lookup.py person "Misato Matsuoka" [--roles 12]`
-  - Searches AniList staff, returns top roles by favourites with MAL anime links.
+  - Resolves the VA to their MAL people page, returns notable roles with
+    MAL anime links.
 
 Output is JSON. Always run it fresh — never answer VA questions from memory
 when the tool is available.
 
 ## Auth
-None. Both sources are keyless read-only. The script sleeps 1s between AniList
-queries (30–90 req/min limit) and backs off on 429 via `Retry-After`.
+None. All sources are keyless read-only. The script sleeps 1s between MAL
+requests and retries 429/5xx.
 See `references/api_notes.md` for why not the official MAL API (no people
-endpoints) or Jikan (unreachable from this network).
+endpoints), Jikan (unreachable from this network), or AniList (dropped
+2026-12-06 after 403ing this network since 2026-10-13).
 
 ## Operating Rules
 1. Default language is Japanese ("Always sub" user preference); only look up dub
@@ -61,13 +67,14 @@ endpoints) or Jikan (unreachable from this network).
    target. The script's `mal_url` field is the canonical way to get it.
 3. If the character search returns multiple candidates and no `--anime` hint was
    given, pass the anime title from the user's question as `--anime`.
-3. MAL links in the JSON are the answer's source links — verify each URL points
+4. MAL links in the JSON are the answer's source links — verify each URL points
    at the claimed page before shipping it to the user.
-4. Notable roles should cover anime beyond the user's known titles too, but a
+5. If the script errors (no match, or MAL unreachable), do not guess the VA:
+   report the failure. Only if MAL itself fails, fall back to `browser.search`
+   for the answer and say so.
+6. Notable roles should cover anime beyond the user's known titles too, but a
    role from one of the user's known anime must always be included and called
    out. The script reads `config.json` (local-only, never committed/pushed;
    list order = priority, top first) and marks matching roles with
    `"known_anime": true`, sorted by priority first. If the file is missing,
    check memory for the list.
-5. If both AniList and MAL fail, fall back to `browser.search` for the
-   answer and say so — do not guess the VA.
