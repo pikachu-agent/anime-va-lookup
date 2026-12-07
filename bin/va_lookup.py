@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic anime voice-actor lookups via MyAnimeList HTML scraping.
+"""Deterministic anime voice-actor lookups via the Tenrai API (Jikan v4).
 
 Modes:
 
@@ -16,26 +16,35 @@ Modes:
       va_lookup.py anime "Cyberpunk: Edgerunners" [--character "David Martinez"]
       -> the anime's cast with Japanese voice actors and MAL links.
 
-Data source (see references/api_notes.md): MAL's own HTML pages, keyless and
-read-only, Python 3 stdlib only, no dependencies.
+Data sources (see references/api_notes.md), Python 3 stdlib only:
 
-  - Character search: https://myanimelist.net/character.php?q=...&cat=character
-    -> character page (Animeography for the --anime hint check + Voice Actors
-    table with language labels) -> people page ("Voice Acting Roles" table).
-  - Person search: https://myanimelist.net/people.php?q=...&cat=person
-    (MAL 303-redirects on an exact match; otherwise first result is parsed).
-  - Anime search: MAL's autocomplete endpoint
-    https://myanimelist.net/search/prefix.json?type=anime&keyword=...
-    -> anime page /anime/{id}/characters (full cast with roles + VAs).
+  Primary: Tenrai (https://api.tenrai.org/v1) — the successor to Jikan's
+  public API, Jikan-v4-compatible, keyless, 120 requests/minute per IP,
+  same MAL ids and response schema. Docs: https://api.tenrai.org/documentation
+    - Character search: /characters?q=... -> /characters/{id}/anime
+      (animeography for the --anime hint check) -> /characters/{id}/voices
+      (Voice Actors table equivalent, with language labels).
+    - Person search: /people?q=... -> /people/{id} (name + kanji) ->
+      /people/{id}/voices ("Voice Acting Roles").
+    - Anime search: /anime?q=... -> /anime/{id}/characters (full cast).
+    - Tenrai returns native myanimelist.net URLs, so mal_url comes
+      straight from the API. Output carries "source": "tenrai".
 
-Output is JSON with stable myanimelist.net links and "source": "mal-scrape".
-Roles come in MAL's recency order, except roles from the user's known anime
-(local config.json) are sorted first, by that list's priority.
+  Fallback: MyAnimeList HTML scraping (the previous sole source), used
+  only when Tenrai fails (timeout / 5xx / unreachable). Output then
+  carries "source": "mal-scrape". A Tenrai "no match" is NOT a failure:
+  it fails loudly instead of falling back, so a miss never silently
+  becomes a different anime's character.
 
-History: the skill originally used AniList GraphQL as its VA source. AniList
-started 403ing this network's egress on 2026-10-13 and never recovered, so
-AniList was dropped entirely on 2026-12-06 and the MAL scrape (previously
-only a fallback) became the sole data source.
+Output is JSON with stable myanimelist.net links. Roles come in recency
+order, except roles from the user's known anime (local config.json) are
+sorted first, by that list's priority.
+
+History: the skill originally used AniList GraphQL. AniList started 403ing
+this network's egress on 2026-10-13 and never recovered, so AniList was
+dropped on 2026-12-06 and MAL scraping became the sole source. Jikan's
+public API — the obvious replacement — was shut down on 2026-10-01; its
+successor Tenrai was verified live on 2026-12-07 and adopted the same day.
 """
 
 import argparse
@@ -52,11 +61,21 @@ import urllib.error
 MAL_BASE = "https://myanimelist.net"
 MAL_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+TENRAI_BASE = "https://api.tenrai.org/v1"
+# Tenrai allows 120 requests/minute per IP (2/s). A request takes ~0.6s
+# here, so a 0.5s sleep after each one keeps us comfortably under the cap.
+TENRAI_SLEEP = 0.5
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.json")
 
 # Cache of fetched people pages within a run (roles + name/kanji come from
 # the same page, and anime mode looks many characters' VAs up).
 _PEOPLE_HTML_CACHE = {}
+# Cache of Tenrai person lookups within a run: mal_id -> (kanji, roles).
+_TENRAI_PERSON_CACHE = {}
+
+
+class TenraiError(Exception):
+    """Tenrai request failed after retries (transport / 5xx / 429)."""
 
 
 def load_known_anime():
@@ -87,11 +106,10 @@ def known_rank(anime_titles, known):
 
 
 # English titles (as the user lists them in config.json) mapped to the romaji
-# titles MAL uses, so known-anime flagging still works now that MAL is the
-# only source: MAL role tables carry romaji titles only, while the old
-# AniList path also supplied English titles to match against. Add entries
-# here if the user's known-anime list grows with a title whose romaji form
-# differs from its English one.
+# titles MAL uses, so known-anime flagging still works: MAL role tables and
+# Tenrai's `title` field both carry MAL-style (often romaji) titles, while
+# Tenrai also supplies `title_english`. Add entries here if the user's
+# known-anime list grows with a title whose romaji form differs.
 KNOWN_TITLE_ALIASES = {
     "my hero academia": ["boku no hero academia"],
     "fire force": ["enen no shouboutai"],
@@ -114,6 +132,359 @@ def mal_display_name(name):
     m = re.match(r"^([^,]+),\s*(.+)$", name)
     return f"{m.group(2)} {m.group(1)}" if m else name
 
+
+def _slug_from_url(url):
+    """'https://myanimelist.net/character/213390/David_Martinez' -> 'David Martinez'."""
+    m = re.search(r"/(\d+)/([^/?#]+)$", url or "")
+    return urllib.parse.unquote(m.group(2)).replace("_", " ") if m else ""
+
+
+def _has_non_ascii(text):
+    return any(ord(c) > 127 for c in (text or ""))
+
+
+# ---------------------------------------------------------------------------
+# Tenrai (primary)
+# ---------------------------------------------------------------------------
+
+def tenrai_get(path, params=None, _retries=2):
+    """GET a Tenrai endpoint, returning parsed JSON (or None on 404).
+
+    Raises TenraiError on transport failures and HTTP errors other than
+    404 after retries, so the caller can fall back to the MAL scrape.
+    """
+    url = TENRAI_BASE + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": MAL_UA,
+                                              "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        if e.code in (429, 500, 502, 503) and _retries > 0:
+            time.sleep(3)
+            return tenrai_get(path, params, _retries - 1)
+        raise TenraiError(f"Tenrai {path} -> HTTP {e.code}")
+    except (OSError, ValueError) as e:
+        # Transient drops (RemoteDisconnected / reset) or bad JSON:
+        # retry like a 5xx instead of dying mid-lookup.
+        if _retries > 0:
+            time.sleep(3)
+            return tenrai_get(path, params, _retries - 1)
+        raise TenraiError(f"Tenrai {path} failed: {e}")
+    finally:
+        time.sleep(TENRAI_SLEEP)
+
+
+def tenrai_character_search(name, limit=25):
+    """GET /characters?q=... -> [{"mal_id", "url", "name"}]."""
+    data = tenrai_get("/characters", {"q": name, "limit": limit})
+    if not data:
+        return []
+    return [{"mal_id": it["mal_id"], "url": it.get("url", ""),
+             "name": it.get("name", "")} for it in data.get("data", [])]
+
+
+def tenrai_character_anime(char_id):
+    """GET /characters/{id}/anime -> [(anime_id, url, [titles])]."""
+    data = tenrai_get(f"/characters/{char_id}/anime")
+    if not data:
+        return []
+    out = []
+    for it in data.get("data", []):
+        a = it.get("anime", {})
+        titles = [t for t in (a.get("title"), a.get("title_english")) if t]
+        out.append((str(a.get("mal_id", "")), a.get("url", ""), titles))
+    return out
+
+
+def tenrai_character_voices(char_id):
+    """GET /characters/{id}/voices -> [{name, mal_url, language, person_id}]."""
+    data = tenrai_get(f"/characters/{char_id}/voices")
+    if not data:
+        return []
+    out = []
+    for it in data.get("data", []):
+        p = it.get("person", {})
+        out.append({"name": p.get("name", ""),
+                    "mal_url": p.get("url", ""),
+                    "language": it.get("language"),
+                    "person_id": p.get("mal_id")})
+    return out
+
+
+def tenrai_person_search(name, limit=10):
+    """GET /people?q=... -> person dict or None (exact match, else first)."""
+    data = tenrai_get("/people", {"q": name, "limit": limit})
+    if not data:
+        return None
+    items = data.get("data", [])
+    if not items:
+        return None
+    query = normalize(name)
+    for it in items:
+        if (normalize(it.get("name")) == query
+                or normalize(mal_display_name(it.get("name"))) == query):
+            return it
+    return items[0]
+
+
+def tenrai_person_detail(person_id):
+    """GET /people/{id} -> (display_name, name_kanji or None, url)."""
+    data = tenrai_get(f"/people/{person_id}")
+    if not data:
+        return None, None, None
+    p = data.get("data", {})
+    given, family = p.get("given_name"), p.get("family_name")
+    kanji = None
+    if given and family and (_has_non_ascii(given) or _has_non_ascii(family)):
+        kanji = family + given
+    return p.get("name"), kanji, p.get("url")
+
+
+def tenrai_person_roles(person_id, limit=12):
+    """GET /people/{id}/voices -> notable roles with MAL anime links.
+
+    The endpoint returns the full role list in one call, recency-ordered
+    (same order as MAL's table). One entry per character (every season is
+    listed separately, which would flood the list); all roles are parsed
+    before the known-anime sort, so a known-anime role is never cut off.
+    """
+    data = tenrai_get(f"/people/{person_id}/voices")
+    if not data:
+        return []
+    roles, seen_characters = [], set()
+    for it in data.get("data", []):
+        a, c = it.get("anime", {}), it.get("character", {})
+        character = mal_display_name(c.get("name", ""))
+        if not character or character in seen_characters:
+            continue
+        seen_characters.add(character)
+        titles = [t for t in (a.get("title"), a.get("title_english")) if t]
+        roles.append({"character": character,
+                      "anime": a.get("title", ""),
+                      "anime_mal_url": a.get("url", ""),
+                      "_titles": titles})
+    known = load_known_anime()
+    for r in roles:
+        rank = known_rank(r["_titles"], known)
+        r["known_anime"] = rank is not None
+        r["_rank"] = rank if rank is not None else 0
+    roles.sort(key=lambda r: (not r["known_anime"], r["_rank"]))
+    for r in roles:
+        del r["_rank"], r["_titles"]
+    return roles[:limit]
+
+
+def tenrai_va_result(person, language, roles_limit):
+    """Shared Tenrai VA result: MAL link + kanji (when listed) + roles.
+
+    `person` is a dict with mal_id / url / name from a voices or search
+    response. Detail + roles are cached per run (anime mode reuses VAs).
+    """
+    pid = person.get("person_id") or person.get("mal_id")
+    if pid in _TENRAI_PERSON_CACHE:
+        kanji, roles = _TENRAI_PERSON_CACHE[pid]
+    else:
+        _name, kanji, url = tenrai_person_detail(pid)
+        roles = tenrai_person_roles(pid, limit=50)
+        _TENRAI_PERSON_CACHE[pid] = (kanji, roles)
+    entry = {"name": mal_display_name(person.get("name", "")),
+             "mal_url": person.get("mal_url") or person.get("url", ""),
+             "language": language,
+             "notable_roles": roles[:roles_limit]}
+    if kanji:
+        entry["name_kanji"] = kanji
+    return entry
+
+
+def tenrai_anime_search(title, limit=10):
+    """GET /anime?q=... -> {"id", "url", "name", "type", "year"} or None.
+
+    Pick order: exact title match (MAL title or English title); otherwise,
+    among titles containing the query, the earliest TV/ONA season (the
+    first season of a franchise); otherwise the top relevance-ranked result.
+    """
+    data = tenrai_get("/anime", {"q": title, "limit": limit})
+    if not data:
+        return None
+    items = data.get("data", [])
+    if not items:
+        return None
+    query = normalize(title)
+    for it in items:
+        if (normalize(it.get("title")) == query
+                or normalize(it.get("title_english")) == query):
+            return _tenrai_anime_item(it)
+    cands = [it for it in items
+             if query and (query in normalize(it.get("title"))
+                           or query in normalize(it.get("title_english")))]
+    if cands:
+        series = [it for it in cands if (it.get("type") or "") in ("TV", "ONA")]
+        pool = series or cands
+        pool.sort(key=lambda it: (it.get("year") or 9999,
+                                  len(it.get("title") or "")))
+        return _tenrai_anime_item(pool[0])
+    return _tenrai_anime_item(items[0])
+
+
+def _tenrai_anime_item(it):
+    return {"id": str(it["mal_id"]), "url": it.get("url", ""),
+            "name": it.get("title", ""),
+            "type": it.get("type"), "year": it.get("year")}
+
+
+def tenrai_anime_cast(anime_id, want=20):
+    """GET /anime/{id}/characters -> [{character, character_mal_url, role,
+    voice_actors: [{name, mal_url, language, person_id}]}]. Paged if needed."""
+    out, page = [], 1
+    while len(out) < want and page <= 4:
+        data = tenrai_get(f"/anime/{anime_id}/characters",
+                          {"limit": 25, "page": page})
+        if not data:
+            break
+        for it in data.get("data", []):
+            c = it.get("character", {})
+            vas = []
+            for v in it.get("voice_actors", []):
+                p = v.get("person", {})
+                vas.append({"name": p.get("name", ""),
+                            "mal_url": p.get("url", ""),
+                            "language": v.get("language"),
+                            "person_id": p.get("mal_id")})
+            out.append({"character": mal_display_name(c.get("name", "")),
+                        "character_mal_url": c.get("url", ""),
+                        "role": it.get("role"),
+                        "voice_actors": vas})
+        pagination = data.get("pagination") or {}
+        if not pagination.get("has_next_page"):
+            break
+        page += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Tenrai commands
+# ---------------------------------------------------------------------------
+
+def _lang_match(label, wanted):
+    return (label or "").strip().lower() == wanted.strip().lower()
+
+
+def cmd_character_tenrai(args):
+    """Character -> Japanese (or requested-language) VA via Tenrai."""
+    wanted = args.lang or "Japanese"
+    hint_variants = []
+    if args.anime:
+        hint_variants.append(normalize(args.anime))
+        resolved = tenrai_anime_search(args.anime)
+        if resolved and resolved.get("name"):
+            hint_variants.append(normalize(resolved["name"]))
+    cands = tenrai_character_search(args.name)
+    query = normalize(args.name)
+    exact = [c for c in cands
+             if normalize(c["name"]) == query
+             or normalize(_slug_from_url(c["url"])) == query]
+    pool = exact or cands
+    for cand in pool:
+        animes = tenrai_character_anime(cand["mal_id"])
+        if hint_variants:
+            titles = [t for _aid, _url, ts in animes for t in ts]
+            if not any(h in normalize(t) or normalize(t) in h
+                       for h in hint_variants for t in titles):
+                # Never fall back to a different anime's character: the
+                # Susanoo lesson (Akame ga Kill!'s Susanoo once answered
+                # for a Kusunoki question). Keep looking, else fail loudly.
+                continue
+        vas = tenrai_character_voices(cand["mal_id"])
+        matched = [v for v in vas if _lang_match(v["language"], wanted)]
+        if not matched:
+            continue
+        seen, actors = set(), []
+        for v in matched:
+            if v["mal_url"] in seen:
+                continue
+            seen.add(v["mal_url"])
+            actors.append(tenrai_va_result(v, v["language"] or wanted,
+                                           args.roles))
+        result = {"character": mal_display_name(cand["name"]),
+                  "character_mal_url": cand["url"],
+                  "source": "tenrai",
+                  "voice_actors": actors}
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    hint = f" in {args.anime!r}" if args.anime else ""
+    print(json.dumps({"error": f"no character {args.name!r}{hint} found (tenrai)"}))
+    return 1
+
+
+def cmd_person_tenrai(args):
+    """Person -> notable roles via Tenrai."""
+    person = tenrai_person_search(args.name)
+    if not person:
+        print(json.dumps({"error": f"no person found for {args.name!r} (tenrai)"}))
+        return 1
+    pid = person["mal_id"]
+    name, kanji, url = tenrai_person_detail(pid)
+    roles = tenrai_person_roles(pid, args.roles)
+    result = {"name": mal_display_name(name or person.get("name", "")),
+              "mal_url": url or person.get("url", ""),
+              "source": "tenrai",
+              "notable_roles": roles}
+    if kanji:
+        result["name_kanji"] = kanji
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_anime_tenrai(args):
+    """Anime -> full cast with VAs via Tenrai."""
+    wanted = args.lang or "Japanese"
+    anime = tenrai_anime_search(args.name)
+    if not anime:
+        print(json.dumps({"error": f"no anime found for {args.name!r} (tenrai)"}))
+        return 1
+    cast = tenrai_anime_cast(anime["id"], want=args.limit)
+    if args.character:
+        query = normalize(args.character)
+        cast = [c for c in cast if normalize(c["character"]) == query]
+        if not cast:
+            print(json.dumps(
+                {"error": f"no character {args.character!r} in {anime['name']!r} (tenrai)"}))
+            return 1
+    if args.role:
+        cast = [c for c in cast if (c.get("role") or "").upper() == args.role.upper()]
+    result = {"anime": anime["name"],
+              "anime_mal_url": anime["url"],
+              "source": "tenrai",
+              "characters": []}
+    for entry in cast[:args.limit]:
+        actors = []
+        seen = set()
+        for v in entry["voice_actors"]:
+            if not _lang_match(v["language"], wanted):
+                continue
+            if v["mal_url"] in seen:
+                continue
+            seen.add(v["mal_url"])
+            actors.append(tenrai_va_result(v, v["language"] or wanted,
+                                           args.roles))
+        result["characters"].append({
+            "character": entry["character"],
+            "character_mal_url": entry["character_mal_url"],
+            "role": entry["role"],
+            "voice_actors": actors,
+        })
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# MAL HTML scraping (fallback when Tenrai fails)
+# ---------------------------------------------------------------------------
 
 def mal_get(url, _retries=2):
     """GET a MAL page with a browser User-Agent. Returns (final_url, html)."""
@@ -143,10 +514,6 @@ def mal_people_html(people_url):
         _PEOPLE_HTML_CACHE[people_url] = mal_get(people_url)[1]
     return _PEOPLE_HTML_CACHE[people_url]
 
-
-# ---------------------------------------------------------------------------
-# Character search + character page
-# ---------------------------------------------------------------------------
 
 def mal_character_search(name, limit=25):
     """character.php search -> [{"id", "url", "name", "slug_name"}]."""
@@ -221,10 +588,6 @@ def mal_character_detail(char_url):
                         lang.group(1).strip() if lang else None))
     return name, animes, vas
 
-
-# ---------------------------------------------------------------------------
-# People pages: name/kanji + Voice Acting Roles
-# ---------------------------------------------------------------------------
 
 def mal_people_url(name):
     """Resolve a VA name to its MyAnimeList people URL.
@@ -333,7 +696,7 @@ def mal_person_roles(people_url, limit=12):
 
 
 def va_result(name, people_url, language, roles_limit):
-    """Shared VA result shape: MAL link + kanji (when listed) + notable roles."""
+    """Shared MAL VA result shape: MAL link + kanji (when listed) + roles."""
     _display, kanji = mal_person_detail(people_url)
     entry = {"name": mal_display_name(name),
              "mal_url": people_url,
@@ -343,10 +706,6 @@ def va_result(name, people_url, language, roles_limit):
         entry["name_kanji"] = kanji
     return entry
 
-
-# ---------------------------------------------------------------------------
-# Anime search (prefix.json autocomplete) + cast page
-# ---------------------------------------------------------------------------
 
 def mal_anime_search(title):
     """Resolve an anime title via MAL's autocomplete endpoint.
@@ -487,12 +846,8 @@ def _parse_cast_main(body):
 
 
 # ---------------------------------------------------------------------------
-# Commands
+# MAL commands (fallback)
 # ---------------------------------------------------------------------------
-
-def _lang_match(label, wanted):
-    return (label or "").strip().lower() == wanted.strip().lower()
-
 
 def cmd_character(args):
     """Character -> Japanese (or requested-language) VA via MAL scrape."""
@@ -602,9 +957,30 @@ def cmd_anime(args):
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Entry point: Tenrai first, MAL scrape on Tenrai failure only
+# ---------------------------------------------------------------------------
+
+def _run_tenrai(args):
+    if args.mode == "character":
+        return cmd_character_tenrai(args)
+    if args.mode == "anime":
+        return cmd_anime_tenrai(args)
+    return cmd_person_tenrai(args)
+
+
+def _run_mal(args):
+    if args.mode == "character":
+        return cmd_character(args)
+    if args.mode == "anime":
+        return cmd_anime(args)
+    return cmd_person(args)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Anime voice-actor lookups via MyAnimeList HTML scraping.")
+        description="Anime voice-actor lookups via the Tenrai API "
+                    "(MAL HTML scraping fallback).")
     sub = ap.add_subparsers(dest="mode", required=True)
 
     c = sub.add_parser("character", help="find a character's voice actor(s)")
@@ -628,11 +1004,14 @@ def main(argv=None):
 
     args = ap.parse_args(argv)
     try:
-        if args.mode == "character":
-            return cmd_character(args)
-        if args.mode == "anime":
-            return cmd_anime(args)
-        return cmd_person(args)
+        return _run_tenrai(args)
+    except TenraiError:
+        # Tenrai unreachable/down: fall back to the MAL HTML scrape.
+        # (A Tenrai "no match" is not an error — it already printed its
+        # own error JSON and returned 1 above, so it never reaches here.)
+        pass
+    try:
+        return _run_mal(args)
     except (OSError, ValueError) as e:
         print(json.dumps({"error": f"MAL request failed: {e}"}))
         return 1
