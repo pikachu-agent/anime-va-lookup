@@ -11,27 +11,32 @@ Deterministic character → voice actor → notable-roles lookups backed by MAL 
 so answers come from a real API instead of model memory.
 
 ## Tooling
-`bin/va_lookup.py` (Python 3 stdlib only, no deps). One data source, no API keys:
-**MyAnimeList HTML scraping** (`myanimelist.net`):
+`bin/va_lookup.py` (Python 3 stdlib only, no deps). Primary data source, no
+API keys: **Tenrai** (`https://api.tenrai.org/v1`) — the successor to Jikan's
+public API, Jikan-v4-compatible, same MAL ids and response schema. Docs:
+`https://api.tenrai.org/documentation`
 
-- Character search: `character.php?q=<name>&cat=character` → character page
-  (Animeography for the `--anime` hint check + Voice Actors table with
-  language labels) → people page ("Voice Acting Roles" table).
-- Person search: MAL's autocomplete endpoint
-  `search/prefix.json?type=person&keyword=...` (people.php search misbehaves
-  for some queries — all-caps "KENN" returns an empty 200 — so it is only
-  the fallback; it 303-redirects on an exact match).
-- Anime search: `search/prefix.json?type=anime&keyword=...` → anime
-  `/characters` page (full cast with roles + VAs). MAL intermittently serves
-  the main anime page's HTML at that URL instead; the script retries once,
-  then parses the main page's "Characters & Voice Actors" section (top cast
-  only) as a degraded fallback.
-- MAL titles are romaji only: the script resolves `--anime` hints through the
-  anime search and maps English known-anime titles to romaji
-  (`KNOWN_TITLE_ALIASES` in the script), so matching still works.
-- Output JSON carries `"source": "mal-scrape"`. Roles come in MAL's recency
-  order, one entry per character — except roles from the user's known anime
-  (local `config.json`) are sorted first, by that list's priority.
+- Character search: `/characters?q=<name>` → `/characters/{id}/anime`
+  (animeography for the `--anime` hint check) → `/characters/{id}/voices`
+  (Japanese VA) → `/people/{id}` (kanji) + `/people/{id}/voices` (roles).
+- Person search: `/people?q=<name>` → `/people/{id}` + `/people/{id}/voices`.
+- Anime search: `/anime?q=<title>` → `/anime/{id}/characters` (full cast
+  with roles + VAs).
+- Tenrai returns native `myanimelist.net` URLs, so the MAL people link
+  comes straight from the API. Output JSON carries `"source": "tenrai"`.
+- **Fallback: MyAnimeList HTML scraping** (`myanimelist.net`), used only
+  when Tenrai fails (timeout / 5xx / unreachable) — character search
+  `character.php?q=<name>&cat=character` → character page (Animeography +
+  Voice Actors table) → people page ("Voice Acting Roles" table); person
+  and anime resolve via MAL's `search/prefix.json` autocomplete endpoint.
+  Fallback output carries `"source": "mal-scrape"`. A Tenrai "no match"
+  is not a failure and does not fall back — it fails loudly instead.
+- Roles come in recency order, one entry per character — except roles from
+  the user's known anime (local `config.json`) are sorted first, by that
+  list's priority. MAL/Tenrai titles are MAL-style (often romaji): the
+  script resolves `--anime` hints through the anime search and maps
+  English known-anime titles to romaji (`KNOWN_TITLE_ALIASES` in the
+  script), so matching still works.
 
 - Character mode: `bin/va_lookup.py character "Gyari" [--anime "Iruma-kun"] [--lang Japanese] [--roles 8]`
   - Searches MAL characters, picks the exact name match (or uses `--anime`
@@ -52,10 +57,11 @@ Output is JSON. Always run it fresh — never answer VA questions from memory
 when the tool is available.
 
 ## Auth
-None. All sources are keyless read-only. The script sleeps 1s between MAL
-requests and retries 429/5xx.
+None. All sources are keyless read-only. Tenrai allows 120 requests/minute
+per IP; the script sleeps 0.5s between Tenrai requests (plus ~0.6s request
+time) and retries 429/5xx. The MAL fallback sleeps 1s between requests.
 See `references/api_notes.md` for why not the official MAL API (no people
-endpoints), Jikan (unreachable from this network), or AniList (dropped
+endpoints), Jikan (public API shut down 2026-10-01), or AniList (dropped
 2026-12-06 after 403ing this network since 2026-10-13).
 
 ## Operating Rules
@@ -69,9 +75,9 @@ endpoints), Jikan (unreachable from this network), or AniList (dropped
    given, pass the anime title from the user's question as `--anime`.
 4. MAL links in the JSON are the answer's source links — verify each URL points
    at the claimed page before shipping it to the user.
-5. If the script errors (no match, or MAL unreachable), do not guess the VA:
-   report the failure. Only if MAL itself fails, fall back to `browser.search`
-   for the answer and say so.
+5. If the script errors (no match, or both Tenrai and MAL unreachable), do
+   not guess the VA: report the failure. Only if both sources fail, fall
+   back to `browser.search` for the answer and say so.
 6. Notable roles should cover anime beyond the user's known titles too, but a
    role from one of the user's known anime must always be included and called
    out. The script reads `config.json` (local-only, never committed/pushed;
