@@ -1,7 +1,26 @@
-# API research notes (2026-10-08, updated 2026-12-06)
+# API research notes (2026-10-08, updated 2026-12-07)
 
-Decision record for why this skill scrapes MyAnimeList HTML instead of
-using an anime API.
+Decision record for the skill's data sources: Tenrai (primary), MAL HTML
+scraping (fallback). Jikan and AniList are both gone as public sources.
+
+## Tenrai — the data source (primary since 2026-12-07)
+- `https://api.tenrai.org/v1`, docs at `https://api.tenrai.org/documentation`
+  (project home: `https://tenrai.org`). The direct successor to Jikan's
+  public API: Jikan-v4-compatible, same MAL ids and response schema, no key,
+  120 requests/minute per IP. Verified live from this sandbox on 2026-12-07:
+  `/characters?q=David Martinez` → mal_id 213390, `/characters/213390/voices`
+  → Japanese VA KENN (people/857); `/people/857/voices`, `/anime?q=...`,
+  `/anime/{id}/characters`, `/people/{id}`, `/characters/{id}/anime` all work.
+- Pipeline: `/characters?q=` → `/characters/{id}/voices` (filter
+  `language == "Japanese"`) → `/people/{id}` (kanji) + `/people/{id}/voices`
+  for roles, with native `mal_id` + canonical MAL URLs on every object.
+  The `/people/{id}/voices` endpoint returns the full role list in one
+  call, recency-ordered (no pagination).
+- Limits: 120/min per IP; the script sleeps 0.5s between requests
+  (~0.6s request time here keeps it near ~55/min) and retries 429/5xx.
+- Tenrai's `title` field is the MAL-style title (often romaji) and
+  `title_english` is also supplied, so English `--anime` hints and
+  known-anime matching both work (see the alias table in the script).
 
 ## Official MAL API v2 — rejected
 - Base `https://api.myanimelist.net/v2`. Read-only works with just the
@@ -12,15 +31,20 @@ using an anime API.
 - Rate limits officially undocumented; community practice ≤ ~1 req/s; abuse
   surfaces as 403 "DoS detected".
 
-## Jikan v4 — ideal but unreachable from here
-- `https://api.jikan.moe/v4`: MAL-backed REST, no key. Would give the perfect
+## Jikan v4 — public API shut down 2026-10-01
+- `https://api.jikan.moe/v4`: MAL-backed REST, no key. Was the ideal
   pipeline: `/characters?q=` → `/characters/{id}/voices` (filter
   `language == "Japanese"`) → `/people/{id}/voices` for roles, with native
   `mal_id` + canonical MAL URLs on every object. Limits 3/s, 60/min.
-- **api.jikan.moe consistently times out from this sandbox's egress**
-  (docs.api.jikan.moe works fine), so the skill cannot depend on it.
-  If Jikan ever becomes reachable, prefer it: one REST chain replaces the
-  scraping below.
+- **The public API was discontinued on 2026-10-01** (announced 2026-06-14:
+  maintenance mode, brownout from 2026-09-01, full shutdown 2026-10-01;
+  direct successor: Tenrai). That is why it hangs everywhere, not just
+  here: it timed out from this sandbox, from the user's own machine, and
+  from the cloud browser on 2026-12-07, while docs.api.jikan.moe still
+  loads; independent status checkers showed 0% uptime over the prior
+  30 days. Do not use api.jikan.moe — use Tenrai above instead. The
+  self-hostable Jikan server (`jikanme/jikan-rest` Docker image) still
+  exists, but there is no reason to run it while Tenrai is up.
 
 ## AniList GraphQL — dropped 2026-12-06
 - `https://graphql.anilist.co` (POST), no key for public reads. Was the
@@ -31,12 +55,13 @@ using an anime API.
 - **AniList started 403ing this network's egress on 2026-10-13 and never
   recovered** (still 403 on 2026-12-06, confirmed on character search).
   The MAL scrape below was the fallback from 2026-10-14 on; on 2026-12-06
-  AniList was removed entirely and the scrape became the sole source.
+  AniList was removed entirely and the scrape became the sole source, until
+  Tenrai (above) replaced it as primary on 2026-12-07.
 - **Limitation that also applied while it lasted: Staff/Character types
   have no `idMal`** — AniList cannot produce MAL people/character links,
   only MAL anime links.
 
-## MAL HTML scraping — the data source (primary since 2026-12-06)
+## MAL HTML scraping — the fallback (sole source 2026-12-06 → 2026-12-07)
 - Verified reachable with plain curl/urllib from this network (fast, no
   Cloudflare block) using a browser User-Agent; 1s between requests,
   retries on 429/5xx.
