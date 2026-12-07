@@ -1,7 +1,7 @@
-# API research notes (2026-10-08)
+# API research notes (2026-10-08, updated 2026-12-06)
 
-Decision record for why this skill uses AniList GraphQL + MAL people.php
-instead of the alternatives.
+Decision record for why this skill scrapes MyAnimeList HTML instead of
+using an anime API.
 
 ## Official MAL API v2 — rejected
 - Base `https://api.myanimelist.net/v2`. Read-only works with just the
@@ -20,38 +20,57 @@ instead of the alternatives.
 - **api.jikan.moe consistently times out from this sandbox's egress**
   (docs.api.jikan.moe works fine), so the skill cannot depend on it.
   If Jikan ever becomes reachable, prefer it: one REST chain replaces the
-  two-source approach below.
+  scraping below.
 
-## AniList GraphQL — chosen as VA source
-- `https://graphql.anilist.co` (POST), no key for public reads. Works from here.
-- Character search: `Page { characters(search:) { ... media { edges {
-  voiceActors(language: JAPANESE) { id name { full native } } node {
-  id idMal title { romaji english native } } } } } }`.
-- Staff roles: `Staff(id:) { characters(sort: FAVOURITES_DESC) { nodes {
-  name { full } media { edges { voiceActors(language: JAPANESE) { id }
-  node { id idMal title { romaji english } } } } } } }` — match the VA's
-  AniList id on each edge to attribute the role, use `idMal` for MAL anime links.
-- Limits: normally 90 req/min, degraded-state banner currently says 30/min.
-  Send a real User-Agent; honor 429 `Retry-After`. Script sleeps 1s per query.
-- **Limitation: Staff/Character types have no `idMal`** — AniList cannot
-  produce MAL people/character links, only MAL anime links.
+## AniList GraphQL — dropped 2026-12-06
+- `https://graphql.anilist.co` (POST), no key for public reads. Was the
+  skill's original VA source: character search with per-media
+  `voiceActors(language: JAPANESE)` edges, Staff queries for notable roles
+  (matched by AniList id, `idMal` for MAL anime links). Limits normally
+  90 req/min (30/min in degraded state).
+- **AniList started 403ing this network's egress on 2026-10-13 and never
+  recovered** (still 403 on 2026-12-06, confirmed on character search).
+  The MAL scrape below was the fallback from 2026-10-14 on; on 2026-12-06
+  AniList was removed entirely and the scrape became the sole source.
+- **Limitation that also applied while it lasted: Staff/Character types
+  have no `idMal`** — AniList cannot produce MAL people/character links,
+  only MAL anime links.
 
-## MAL people.php — chosen as MAL-link resolver
-- `GET https://myanimelist.net/people.php?q=<name>&cat=person` with a browser
-  User-Agent: on an exact name match MAL 303-redirects straight to
-  `/people/{id}/{slug}`; urllib follows it and `resp.geturl()` is the link.
-  Otherwise the first `href="https://myanimelist.net/people/…"` in the
-  search-results HTML is used.
-- Reachable with plain curl from this network (fast, no Cloudflare block).
-
-## MAL HTML scraping — automatic fallback when AniList is down
-- Verified 2026-10-14: AniList 403s this network's egress, so the script now
-  falls back to scraping MAL's own pages (all reachable, all parseable):
-  `character.php?q=…&cat=character` → character page (Animeography anime ids
-  for the anime-hint check + Voice Actors table with language labels) →
-  people page "Voice Acting Roles" table (character → anime → anime URL).
-- Output carries `"source": "mal-scrape"`; roles are in MAL's recency order,
-  not favourites order. `character.php` results need no anime-search step
-  (MAL's `anime.php?q=` ignores the query via plain GET, so anime→id
-  resolution still goes through AniList).
-- Rate: 1s between MAL requests; retries on 429/5xx.
+## MAL HTML scraping — the data source (primary since 2026-12-06)
+- Verified reachable with plain curl/urllib from this network (fast, no
+  Cloudflare block) using a browser User-Agent; 1s between requests,
+  retries on 429/5xx.
+- Character: `character.php?q=…&cat=character` → character page
+  (Animeography anime titles for the `--anime` hint check + Voice Actors
+  table with language labels, one table per VA) → people page
+  "Voice Acting Roles" table (character → anime → anime URL). Parse the
+  roles table **per row** — anime link first, then the character link in
+  the same row. A regex spanning rows misattributes roles by one row
+  (found 2026-12-06: Loid Forger was paired with the wrong anime).
+- Person: `search/prefix.json?type=person&keyword=…` (MAL's autocomplete
+  endpoint) — exact name match wins, else top relevance result. Needed
+  because `people.php?q=…&cat=person` misbehaves for some queries
+  (all-caps "KENN" returns an empty 200); people.php is the fallback
+  (303-redirects on an exact match, else first result link).
+- Anime: `search/prefix.json?type=anime&keyword=…` → anime `/characters`
+  page (full cast, `js-anime-character-table` tables with role + per-language
+  VAs). Pick order: exact title match; else the earliest TV/ONA season
+  among titles containing the query (the franchise's first season); else
+  the top relevance-ranked result. MAL intermittently serves the main anime
+  page's HTML at the `/characters` URL (same URL, main-page title, top cast
+  only) — the script retries once, then parses the main page's
+  "Characters & Voice Actors" section as a degraded fallback.
+- MAL's `anime.php?q=` ignores the query via plain GET — never use it for
+  anime search; prefix.json is the working route.
+- Output carries `"source": "mal-scrape"`; roles are in MAL's recency
+  order (one entry per character), not favourites order.
+- MAL titles are romaji only, while the user's known-anime list is in
+  English: `--anime` hints are resolved through the anime search, and
+  known-anime matching uses an English→romaji alias table
+  (`KNOWN_TITLE_ALIASES` in the script, e.g. "My Hero Academia" →
+  "Boku no Hero Academia", "Fire Force" → "Enen no Shouboutai").
+- Quirks found while building this: `character.php` search 404s when there
+  are no results (treated as "no match"); the Voice Actors table can list
+  a second Japanese VA for a later season (e.g. Misato Matsuoka as Julius
+  in Re:Zero 4th Season alongside Takuya Eguchi) — the script reports all
+  of them, first-listed first.
