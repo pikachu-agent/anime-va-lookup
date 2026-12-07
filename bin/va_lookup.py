@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Deterministic anime voice-actor lookups: AniList GraphQL + MyAnimeList link resolution.
+"""Deterministic anime voice-actor lookups via MyAnimeList HTML scraping.
 
-Two modes:
+Modes:
 
   Character lookup (default):
       va_lookup.py character "Gyari" [--anime "Iruma-kun"] [--lang Japanese]
@@ -12,19 +12,34 @@ Two modes:
       va_lookup.py person "Misato Matsuoka" [--roles 10]
       -> the voice actor's notable roles with MyAnimeList links.
 
-Design notes (see references/api_notes.md):
-- AniList GraphQL (https://graphql.anilist.co, no key) is the VA data source:
-  per-media `voiceActors(language: JAPANESE)` edges give deterministic
-  character -> VA mapping with id/name in both scripts.
-- AniList's Staff/Character types carry NO MAL id, so MAL links are resolved
-  separately: MAL's people search (`people.php?q=...&cat=person`) 303-redirects
-  to the exact-match person page; otherwise the first search result is parsed
-  from the HTML. This yields stable `myanimelist.net/people/{id}` links.
-- The official MAL API v2 has no character/people endpoints at all, and Jikan
-  (which would be ideal) is unreachable from this network, hence this combo.
+  Anime lookup:
+      va_lookup.py anime "Cyberpunk: Edgerunners" [--character "David Martinez"]
+      -> the anime's cast with Japanese voice actors and MAL links.
+
+Data source (see references/api_notes.md): MAL's own HTML pages, keyless and
+read-only, Python 3 stdlib only, no dependencies.
+
+  - Character search: https://myanimelist.net/character.php?q=...&cat=character
+    -> character page (Animeography for the --anime hint check + Voice Actors
+    table with language labels) -> people page ("Voice Acting Roles" table).
+  - Person search: https://myanimelist.net/people.php?q=...&cat=person
+    (MAL 303-redirects on an exact match; otherwise first result is parsed).
+  - Anime search: MAL's autocomplete endpoint
+    https://myanimelist.net/search/prefix.json?type=anime&keyword=...
+    -> anime page /anime/{id}/characters (full cast with roles + VAs).
+
+Output is JSON with stable myanimelist.net links and "source": "mal-scrape".
+Roles come in MAL's recency order, except roles from the user's known anime
+(local config.json) are sorted first, by that list's priority.
+
+History: the skill originally used AniList GraphQL as its VA source. AniList
+started 403ing this network's egress on 2026-10-13 and never recovered, so
+AniList was dropped entirely on 2026-12-06 and the MAL scrape (previously
+only a fallback) became the sole data source.
 """
 
 import argparse
+import html
 import json
 import os
 import re
@@ -34,11 +49,14 @@ import urllib.parse
 import urllib.request
 import urllib.error
 
-ANILIST = "https://graphql.anilist.co"
-MAL_SEARCH = "https://myanimelist.net/people.php"
-USER_AGENT = "anime-va-lookup/1.0 (Pika/Muse skill; contact: none)"
-LANG_CODES = {"japanese": "JAPANESE", "english": "ENGLISH"}
+MAL_BASE = "https://myanimelist.net"
+MAL_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.json")
+
+# Cache of fetched people pages within a run (roles + name/kanji come from
+# the same page, and anime mode looks many characters' VAs up).
+_PEOPLE_HTML_CACHE = {}
 
 
 def load_known_anime():
@@ -58,125 +76,47 @@ def known_rank(anime_titles, known):
     "Cherry Magic" matches "Cherry Magic! Thirty Years of Virginity...".
     Lower rank = higher priority (list order).
     """
-    titles = [t.lower() for t in anime_titles if t]
+    titles = [normalize(t) for t in anime_titles if t]
     for i, k in enumerate(known):
-        k = k.lower()
-        for t in titles:
-            if k == t or k in t or t in k:
-                return i
+        variants = [normalize(k)] + KNOWN_TITLE_ALIASES.get(normalize(k), [])
+        for v in variants:
+            for t in titles:
+                if v == t or v in t or t in v:
+                    return i
     return None
 
 
-def _http(req, data=None, _retries=2):
-    req.add_header("User-Agent", USER_AGENT)
-    try:
-        with urllib.request.urlopen(req, data=data, timeout=30) as resp:
-            return resp, resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        if e.code == 429 and _retries > 0:
-            wait = int(e.headers.get("Retry-After", "10") or 10)
-            time.sleep(wait)
-            return _http(req, data, _retries - 1)
-        if e.code in (500, 502, 503) and _retries > 0:
-            # AniList occasionally 500s on complex queries; one retry is safe
-            # since all our requests are idempotent reads.
-            time.sleep(2)
-            return _http(req, data, _retries - 1)
-        raise
-
-
-def graphql(query, variables):
-    payload = json.dumps({"query": query, "variables": variables}).encode()
-    req = urllib.request.Request(
-        ANILIST, data=payload, headers={"Content-Type": "application/json"})
-    _, body = _http(req)
-    result = json.loads(body)
-    if result.get("errors"):
-        raise RuntimeError(f"AniList error: {result['errors'][0].get('message')}")
-    time.sleep(1.0)  # stay well under the 30-90 req/min limit
-    return result["data"]
-
-
-CHAR_SEARCH = """
-query ($q: String, $page: Int) {
-  Page(page: $page, perPage: 10) {
-    pageInfo { hasNextPage }
-    characters(search: $q) {
-      id
-      name { full native }
-      favourites
-      media(sort: TRENDING_DESC, type: ANIME, perPage: 5) {
-        edges {
-          voiceActors(language: JAPANESE) { id name { full native } }
-          node { id idMal title { romaji english native } }
-        }
-      }
-    }
-  }
+# English titles (as the user lists them in config.json) mapped to the romaji
+# titles MAL uses, so known-anime flagging still works now that MAL is the
+# only source: MAL role tables carry romaji titles only, while the old
+# AniList path also supplied English titles to match against. Add entries
+# here if the user's known-anime list grows with a title whose romaji form
+# differs from its English one.
+KNOWN_TITLE_ALIASES = {
+    "my hero academia": ["boku no hero academia"],
+    "fire force": ["enen no shouboutai"],
+    "cherry magic": ["30 sai made doutei da to mahoutsukai ni nareru rashii"],
+    "cool doji danshi": ["play it cool guys"],
 }
-"""
-
-# NOTE: AniList 500s on the deeply nested Staff -> characters -> media path,
-# so roles are resolved in two steps: staff -> character ids, then one aliased
-# batch query over Character(id:) -> media edges.
-STAFF_BASIC = """
-query ($id: Int) {
-  Staff(id: $id) {
-    id
-    name { full native }
-    languageV2
-    siteUrl
-    characters(perPage: 24, sort: FAVOURITES_DESC) {
-      nodes { id name { full } }
-    }
-  }
-}
-"""
-
-CHAR_MEDIA_TMPL = """{alias}: Character(id: {cid}) {{
-  id
-  name {{ full }}
-  media(sort: TRENDING_DESC, type: ANIME, perPage: 5) {{
-    edges {{
-      voiceActors(language: JAPANESE) {{ id }}
-      node {{ idMal title {{ romaji english }} }}
-    }}
-  }}
-}}"""
 
 
-def mal_people_url(name):
-    """Resolve a VA name to its MyAnimeList people URL.
-
-    MAL's people search 303-redirects to the person page on an exact match;
-    urllib follows the redirect, so resp.geturl() is the answer. Otherwise
-    parse the first search-result link out of the HTML.
-    """
-    params = urllib.parse.urlencode({"q": name, "cat": "person"})
-    req = urllib.request.Request(f"{MAL_SEARCH}?{params}")
-    resp, body = _http(req)
-    url = resp.geturl()
-    m = re.search(r"https://myanimelist\.net/people/(\d+)/([A-Za-z0-9_%-]+)", url)
-    if m:
-        return f"https://myanimelist.net/people/{m.group(1)}/{m.group(2)}"
-    # Fallback: first result link in the search-results HTML.
-    m = re.search(r'href="(https://myanimelist\.net/people/\d+/[^"]+)"', body)
-    if m:
-        return m.group(1)
-    return None
+def normalize(text):
+    """Lowercase, punctuation-free, single-spaced text for title/name matching."""
+    if not text:
+        return ""
+    text = html.unescape(text).lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
-# ---------------------------------------------------------------------------
-# MAL HTML fallback (used when AniList is unreachable: 403/rate-limit).
-# MAL's own pages are reachable with plain curl from this network and are
-# fully parseable: character search -> character page (Animeography +
-# Voice Actors table) -> people page (Voice Acting Roles table).
-# ---------------------------------------------------------------------------
-MAL_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-          "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+def mal_display_name(name):
+    """'Taniyama, Kishou' -> 'Kishou Taniyama' for friendlier output."""
+    m = re.match(r"^([^,]+),\s*(.+)$", name)
+    return f"{m.group(2)} {m.group(1)}" if m else name
 
 
 def mal_get(url, _retries=2):
+    """GET a MAL page with a browser User-Agent. Returns (final_url, html)."""
     req = urllib.request.Request(url, headers={"User-Agent": MAL_UA})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -186,58 +126,201 @@ def mal_get(url, _retries=2):
             time.sleep(3)
             return mal_get(url, _retries - 1)
         raise
+    except OSError:
+        # Transient drops (RemoteDisconnected / reset under rapid requests):
+        # retry like a 5xx instead of dying mid-lookup.
+        if _retries > 0:
+            time.sleep(3)
+            return mal_get(url, _retries - 1)
+        raise
     finally:
         time.sleep(1.0)  # be gentle with MAL
 
 
-def mal_character_search(name, limit=10):
-    """character.php search -> [(char_id, char_url, name)]."""
-    url = ("https://myanimelist.net/character.php?" +
+def mal_people_html(people_url):
+    """Fetch a people page once per run (roles + name/kanji share the fetch)."""
+    if people_url not in _PEOPLE_HTML_CACHE:
+        _PEOPLE_HTML_CACHE[people_url] = mal_get(people_url)[1]
+    return _PEOPLE_HTML_CACHE[people_url]
+
+
+# ---------------------------------------------------------------------------
+# Character search + character page
+# ---------------------------------------------------------------------------
+
+def mal_character_search(name, limit=25):
+    """character.php search -> [{"id", "url", "name", "slug_name"}]."""
+    url = (f"{MAL_BASE}/character.php?" +
            urllib.parse.urlencode({"q": name, "cat": "character"}))
-    _, html = mal_get(url)
+    try:
+        final_url, body = mal_get(url)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return []  # MAL 404s searches with no results
+        raise
+    # A single unambiguous match redirects straight to the character page.
+    m = re.match(r"https://myanimelist\.net/character/(\d+)/([^/?#]+)", final_url)
+    if m:
+        return [{"id": m.group(1), "url": final_url,
+                 "name": mal_display_name(urllib.parse.unquote(m.group(2)).replace("_", " ")),
+                 "slug_name": urllib.parse.unquote(m.group(2)).replace("_", " ")}]
     out, seen = [], set()
-    for m in re.finditer(r'href="(https://myanimelist\.net/character/(\d+)/[^"]+)"', html):
-        if m.group(2) in seen:
+    for m in re.finditer(
+            r'href="(https://myanimelist\.net/character/(\d+)/([^"/]+))"[^>]*>([^<]{1,80})',
+            body):
+        cid, slug, text = m.group(2), m.group(3), html.unescape(m.group(4)).strip()
+        if cid in seen or not text:
             continue
-        seen.add(m.group(2))
-        t = re.search(re.escape(m.group(1)) + r'"[^>]*>([^<]{1,60})', html)
-        out.append((m.group(2), m.group(1), t.group(1).strip() if t else ""))
+        seen.add(cid)
+        out.append({"id": cid, "url": m.group(1), "name": text,
+                    "slug_name": urllib.parse.unquote(slug).replace("_", " ")})
         if len(out) >= limit:
             break
     return out
 
 
 def mal_character_detail(char_url):
-    """Character page -> ([(anime_id, anime_title)], [(va_name, va_url, lang)])."""
-    _, html = mal_get(char_url)
+    """Character page -> (canonical_name, [(anime_id, anime_url, title)],
+    [(va_name, va_url, language)])."""
+    _, body = mal_get(char_url)
+    # Canonical name from the <title>: "Julius Juukulius (Re:Zero ...) - MAL".
+    name = None
+    m = re.search(r"<title>\s*(.+?)\s*(?:\([^)]*\)\s*)?-\s*MyAnimeList\.net", body, re.S)
+    if m:
+        name = html.unescape(m.group(1)).strip()
+
     animes = []
-    asec = html[html.find("Animeography"):html.find("Animeography") + 6000]
-    for m in re.finditer(r'href="(https://myanimelist\.net/anime/(\d+)/[^"]+)"[^>]*>([^<]{1,80})', asec):
-        if m.group(2) not in {a[0] for a in animes}:
-            animes.append((m.group(2), m.group(3).strip()))
+    start = body.find("Animeography")
+    if start >= 0:
+        ends = [body.find("Mangaography", start), body.find("Voice Actors", start)]
+        end = min(e for e in ends if e > start) if any(e > start for e in ends) else len(body)
+        sec = body[start:end]
+        for m in re.finditer(
+                r'href="(https://myanimelist\.net/anime/(\d+)/([^"/]+))"[^>]*>([^<]{1,120})',
+                sec):
+            url, aid, text = m.group(1), m.group(2), html.unescape(m.group(4)).strip()
+            if "/video" in url or not text:
+                continue
+            if aid not in {a[0] for a in animes}:
+                animes.append((aid, url, text))
+
     vas = []
-    vsec = html[html.find("Voice Actors"):html.find("Voice Actors") + 8000]
-    for m in re.finditer(r'href="(https://myanimelist\.net/people/(\d+)/[^"]+)"[^>]*>([^<]+)</a>', vsec):
-        lang = re.search(re.escape(m.group(1)) + r'.*?<small>([^<]+)</small>', vsec, re.S)
-        vas.append((m.group(3).strip(), m.group(1), lang.group(1) if lang else None))
-    return animes, vas
+    vstart = body.find("Voice Actors")
+    if vstart >= 0:
+        # Each VA is its own <table>; the section runs to the page's ad block.
+        # Bound the slice so footer tables can't leak in as phantom VAs.
+        sec = body[vstart:vstart + 30000]
+        for table in re.findall(r"<table[^>]*>(.*?)</table>", sec, re.S):
+            m = re.search(
+                r'href="(https://myanimelist\.net/people/(\d+)/[^"]+)"[^>]*>([^<]+)</a>',
+                table)
+            if not m:
+                continue
+            lang = re.search(r"<small>([^<]+)</small>", table)
+            vas.append((html.unescape(m.group(3)).strip(), m.group(1),
+                        lang.group(1).strip() if lang else None))
+    return name, animes, vas
+
+
+# ---------------------------------------------------------------------------
+# People pages: name/kanji + Voice Acting Roles
+# ---------------------------------------------------------------------------
+
+def mal_people_url(name):
+    """Resolve a VA name to its MyAnimeList people URL.
+
+    Primary: MAL's autocomplete endpoint (prefix.json?type=person) — exact
+    name match wins, else the top relevance-ranked result. This is needed
+    because people.php search misbehaves for some queries (e.g. all-caps
+    "KENN" returns an empty 200 with cat=person).
+    Fallback: MAL's people search 303-redirects to the person page on an
+    exact match; urllib follows the redirect, so resp.geturl() is the
+    answer. Otherwise parse the first search-result link out of the HTML.
+    """
+    url = (f"{MAL_BASE}/search/prefix.json?" +
+           urllib.parse.urlencode({"type": "person", "keyword": name}))
+    try:
+        _, body = mal_get(url)
+        data = json.loads(body)
+        items = []
+        for cat in data.get("categories", []):
+            if cat.get("type") == "person":
+                items.extend(cat.get("items", []))
+        if items:
+            query = normalize(name)
+            for it in items:
+                if (normalize(mal_display_name(it.get("name"))) == query
+                        or normalize(it.get("name")) == query):
+                    return it["url"]
+            return items[0]["url"]
+    except ValueError:
+        pass
+    url = (f"{MAL_BASE}/people.php?" +
+           urllib.parse.urlencode({"q": name, "cat": "person"}))
+    final_url, body = mal_get(url)
+    m = re.search(r"https://myanimelist\.net/people/(\d+)/([A-Za-z0-9_%-]+)", final_url)
+    if m:
+        return f"https://myanimelist.net/people/{m.group(1)}/{m.group(2)}"
+    m = re.search(r'href="(https://myanimelist\.net/people/\d+/[^"]+)"', body)
+    return m.group(1) if m else None
+
+
+def mal_person_detail(people_url):
+    """People page -> (display_name, name_kanji or None).
+
+    Kanji comes from the sidebar's Given/Family name fields, e.g.
+    Given name: 拓也 / Family name: 江口 -> 江口拓也.
+    """
+    body = mal_people_html(people_url)
+    name = None
+    m = re.search(r"<title>\s*([^-<]+?)\s*-\s*MyAnimeList\.net", body)
+    if m:
+        name = html.unescape(m.group(1)).strip()
+    given = re.search(r"Given name:</span>\s*([^<\s][^<]*)", body)
+    family = re.search(r"Family name:</span>\s*([^<\s][^<]*)", body)
+    kanji = None
+    if given and family:
+        kanji = (family.group(1).strip() + given.group(1).strip())
+    return name, kanji
 
 
 def mal_person_roles(people_url, limit=12):
-    """People page 'Voice Acting Roles' table -> roles with MAL anime links."""
-    _, html = mal_get(people_url)
-    idx = html.find("Voice Acting Roles")
-    sec = html[idx:idx + 60000] if idx > 0 else ""
-    roles = []
-    for m in re.finditer(
-            r'href="(https://myanimelist\.net/character/\d+/[^"]+)"[^>]*>([^<]+)</a>'
-            r'.*?href="(https://myanimelist\.net/anime/(\d+)/[^"]+)"[^>]*>([^<]+)</a>',
-            sec, re.S):
-        roles.append({"character": mal_display_name(m.group(2).strip()),
-                      "anime": m.group(5).strip(),
-                      "anime_mal_url": m.group(3)})
-        if len(roles) >= limit * 2:
-            break
+    """People page 'Voice Acting Roles' table -> roles with MAL anime links.
+
+    Parsed per table row (anime link first, then character link within the
+    same row) — pairing across rows misattributes roles. All roles are
+    parsed before the known-anime sort, so a known-anime role is never cut
+    off by the recency-ordered head of the list.
+    """
+    body = mal_people_html(people_url)
+    roles, seen, seen_characters = [], set(), set()
+    start = body.find("js-table-people-character")
+    if start >= 0:
+        table_end = body.find("</table>", start)
+        sec = body[start:table_end if table_end > start else len(body)]
+        for row in re.split(r"<tr[ >]", sec):
+            am = re.search(
+                r'href="(https://myanimelist\.net/anime/\d+/[^"]+)" '
+                r'class="js-people-title">([^<]+)</a>', row)
+            cm = re.search(
+                r'href="(https://myanimelist\.net/character/\d+/[^"]+)"[^>]*>([^<]+)</a>',
+                row)
+            if not am or not cm:
+                continue
+            character = mal_display_name(html.unescape(cm.group(2)).strip())
+            anime = html.unescape(am.group(2)).strip()
+            # One entry per character (MAL lists every season separately,
+            # which would flood the list with e.g. six Aizawa entries);
+            # the first occurrence is the most recent, since MAL's default
+            # sort is Most Recent.
+            if character in seen_characters:
+                continue
+            seen_characters.add(character)
+            if (character, anime) in seen:
+                continue
+            seen.add((character, anime))
+            roles.append({"character": character, "anime": anime,
+                          "anime_mal_url": am.group(1)})
     known = load_known_anime()
     for r in roles:
         rank = known_rank([r["anime"]], known)
@@ -249,38 +332,209 @@ def mal_person_roles(people_url, limit=12):
     return roles[:limit]
 
 
-def mal_display_name(name):
-    """'Taniyama, Kishou' -> 'Kishou Taniyama' for friendlier output."""
-    m = re.match(r"^([^,]+),\s*(.+)$", name)
-    return f"{m.group(2)} {m.group(1)}" if m else name
+def va_result(name, people_url, language, roles_limit):
+    """Shared VA result shape: MAL link + kanji (when listed) + notable roles."""
+    _display, kanji = mal_person_detail(people_url)
+    entry = {"name": mal_display_name(name),
+             "mal_url": people_url,
+             "language": language,
+             "notable_roles": mal_person_roles(people_url, roles_limit)}
+    if kanji:
+        entry["name_kanji"] = kanji
+    return entry
 
 
-def cmd_character_mal(args):
-    """MAL-scrape fallback for character mode (no AniList needed)."""
-    cands = mal_character_search(args.name)
-    lowered = args.name.strip().lower()
-    exact = [c for c in cands if c[2].lower() == lowered]
-    pool = exact or cands
-    for _cid, curl_, cname in pool:
-        animes, vas = mal_character_detail(curl_)
-        if args.anime:
-            hint = args.anime.lower()
-            if not any(hint in a[1].lower() for a in animes):
-                continue
-        jvas = [v for v in vas if (v[2] or "").lower() == "japanese"]
-        if not jvas and vas:
-            jvas = vas[:1]
-        if not jvas:
+# ---------------------------------------------------------------------------
+# Anime search (prefix.json autocomplete) + cast page
+# ---------------------------------------------------------------------------
+
+def mal_anime_search(title):
+    """Resolve an anime title via MAL's autocomplete endpoint.
+
+    Returns {"id", "url", "name", "media_type", "start_year"} or None.
+    Pick order: exact title match; otherwise, among titles containing the
+    query, the earliest TV/ONA season (the first season of a franchise);
+    otherwise the top relevance-ranked result.
+    """
+    url = (f"{MAL_BASE}/search/prefix.json?" +
+           urllib.parse.urlencode({"type": "anime", "keyword": title}))
+    _, body = mal_get(url)
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    items = []
+    for cat in data.get("categories", []):
+        if cat.get("type") == "anime":
+            items.extend(cat.get("items", []))
+    if not items:
+        return None
+    query = normalize(title)
+    for it in items:
+        if normalize(it.get("name")) == query:
+            return _anime_item(it)
+    cands = [it for it in items if query and query in normalize(it.get("name"))]
+    if cands:
+        series = [it for it in cands
+                  if (it.get("payload") or {}).get("media_type") in ("TV", "ONA")]
+        pool = series or cands
+        pool.sort(key=lambda it: (
+            (it.get("payload") or {}).get("start_year") or 9999,
+            len(it.get("name") or "")))
+        return _anime_item(pool[0])
+    return _anime_item(items[0])
+
+
+def _anime_item(it):
+    payload = it.get("payload") or {}
+    return {"id": str(it["id"]), "url": it["url"], "name": it.get("name"),
+            "media_type": payload.get("media_type"),
+            "start_year": payload.get("start_year")}
+
+
+def mal_anime_cast(anime_id):
+    """Anime /characters page -> [{character, character_mal_url, role,
+    voice_actors: [{name, mal_url, language}]}]. Full cast, role-sorted
+    as MAL lists it (main characters first).
+
+    MAL intermittently serves the main anime page's HTML at the
+    /characters URL (same URL, main-page title, only the top cast); if the
+    full-cast marker is missing, retry once, then parse the main page's
+    "Characters & Voice Actors" section as a degraded fallback.
+    """
+    _, body = mal_get(f"{MAL_BASE}/anime/{anime_id}/characters")
+    if "js-anime-character-table" not in body:
+        _, body = mal_get(f"{MAL_BASE}/anime/{anime_id}/characters")
+    if "js-anime-character-table" in body:
+        return _parse_cast_full(body)
+    _, main = mal_get(f"{MAL_BASE}/anime/{anime_id}")
+    return _parse_cast_main(main)
+
+
+def _parse_cast_full(body):
+    out = []
+    for table in re.finditer(
+            r'<table[^>]*class="js-anime-character-table"[^>]*>(.*?)</table>\s*</td>',
+            body, re.S):
+        block = table.group(1)
+        cm = re.search(
+            r'href="(https://myanimelist\.net/character/\d+/[^"]+)"[^>]*>'
+            r'\s*<h3 class="h3_character_name">([^<]+)</h3>', block)
+        if not cm:
             continue
-        result = {"character": cname, "character_mal_url": curl_,
-                  "source": "mal-scrape", "voice_actors": []}
-        for vname, vurl, vlang in jvas:
-            result["voice_actors"].append({
-                "name": mal_display_name(vname),
-                "mal_url": vurl,
-                "language": vlang or args.lang,
-                "notable_roles": mal_person_roles(vurl, args.roles),
-            })
+        char_url, char_name = cm.group(1), html.unescape(cm.group(2)).strip()
+        role = None
+        rm = re.search(
+            r'<div class="spaceit_pad">\s*(Main|Supporting|Background)&nbsp;',
+            block)
+        if rm:
+            role = rm.group(1)
+        vas = []
+        for vm in re.finditer(
+                r'<tr class="js-anime-character-va-lang">(.*?)</tr>', block, re.S):
+            vblock = vm.group(1)
+            pm = re.search(
+                r'href="(https://myanimelist\.net/people/\d+/[^"]+)"[^>]*>([^<]+)</a>',
+                vblock)
+            if not pm:
+                continue
+            lang = re.search(
+                r'class="[^"]*js-anime-character-language[^"]*"[^>]*>\s*([^<]+)',
+                vblock)
+            vas.append({"name": html.unescape(pm.group(2)).strip(),
+                        "mal_url": pm.group(1),
+                        "language": lang.group(1).strip() if lang else None})
+        out.append({"character": mal_display_name(char_name),
+                    "character_mal_url": char_url, "role": role,
+                    "voice_actors": vas})
+    return out
+
+
+def _parse_cast_main(body):
+    """Main anime page's "Characters & Voice Actors" section (top cast only).
+
+    Each character is an outer <table width="100%"> (the nested VA table
+    has no width attribute, so splitting on the outer opening tag is safe).
+    """
+    out = []
+    start = body.find("detail-characters-list")
+    sec = body[start:] if start >= 0 else body
+    for block in re.split(
+            r'<table border="0" cellpadding="0" cellspacing="0" width="100%">',
+            sec)[1:]:
+        cm = re.search(
+            r'<h3 class="h3_characters_voice_actors">'
+            r'<a href="(https://myanimelist\.net/character/\d+/[^"]+)">([^<]+)</a>',
+            block)
+        if not cm:
+            continue
+        char_url, char_name = cm.group(1), html.unescape(cm.group(2)).strip()
+        role = None
+        rm = re.search(r"<small>(Main|Supporting|Background)</small>", block)
+        if rm:
+            role = rm.group(1)
+        vas = []
+        for pm in re.finditer(
+                r'<a href="(https://myanimelist\.net/people/\d+/[^"]+)"[^>]*>'
+                r"([^<]+)</a><br>\s*<small>([^<]+)</small>", block):
+            vas.append({"name": html.unescape(pm.group(2)).strip(),
+                        "mal_url": pm.group(1),
+                        "language": pm.group(3).strip()})
+        out.append({"character": mal_display_name(char_name),
+                    "character_mal_url": char_url, "role": role,
+                    "voice_actors": vas})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def _lang_match(label, wanted):
+    return (label or "").strip().lower() == wanted.strip().lower()
+
+
+def cmd_character(args):
+    """Character -> Japanese (or requested-language) VA via MAL scrape."""
+    wanted = args.lang or "Japanese"
+    # Resolve the --anime hint to MAL's romaji title as well as keeping the
+    # raw hint: MAL animeography lists romaji titles only, so an English
+    # hint like "Kusunoki's Garden of Gods" would never match
+    # "Kami no Niwatsuki Kusunoki-tei" on its own.
+    hint_variants = []
+    if args.anime:
+        hint_variants.append(normalize(args.anime))
+        resolved = mal_anime_search(args.anime)
+        if resolved and resolved.get("name"):
+            hint_variants.append(normalize(resolved["name"]))
+    cands = mal_character_search(args.name)
+    query = normalize(args.name)
+    exact = [c for c in cands
+             if normalize(c["name"]) == query or normalize(c["slug_name"]) == query]
+    pool = exact or cands
+    for cand in pool:
+        canon_name, animes, vas = mal_character_detail(cand["url"])
+        if hint_variants:
+            if not any(h in normalize(t) or normalize(t) in h
+                       for h in hint_variants
+                       for _aid, _url, t in animes):
+                # Never fall back to a different anime's character: the
+                # Susanoo lesson (Akame ga Kill!'s Susanoo once answered
+                # for a Kusunoki question). Keep looking, else fail loudly.
+                continue
+        matched = [v for v in vas if _lang_match(v[2], wanted)]
+        if not matched:
+            continue
+        seen, actors = set(), []
+        for vname, vurl, vlang in matched:
+            if vurl in seen:
+                continue
+            seen.add(vurl)
+            actors.append(va_result(vname, vurl, vlang or wanted, args.roles))
+        result = {"character": canon_name or mal_display_name(cand["name"]),
+                  "character_mal_url": cand["url"],
+                  "source": "mal-scrape",
+                  "voice_actors": actors}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     hint = f" in {args.anime!r}" if args.anime else ""
@@ -288,329 +542,69 @@ def cmd_character_mal(args):
     return 1
 
 
-def cmd_person_mal(args):
-    """MAL-scrape fallback for person mode."""
+def cmd_person(args):
+    """Person -> notable roles via MAL scrape."""
     url = mal_people_url(args.name)
     if not url:
         print(json.dumps({"error": f"no person found for {args.name!r} (mal)"}))
         return 1
-    _final, html = mal_get(url)
-    m = re.search(r"<title>\s*([^-<]+?)\s*- MyAnimeList.net", html)
-    result = {"name": (m.group(1).strip() if m else args.name),
+    name, kanji = mal_person_detail(url)
+    result = {"name": name or args.name,
               "mal_url": url,
               "source": "mal-scrape",
               "notable_roles": mal_person_roles(url, args.roles)}
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
-
-
-def pick_character(name, candidates, anime_hint=None):
-    """Deterministic pick: exact name match first, then anime hint.
-
-    If an anime hint is given but no candidate appears in that anime, return
-    None instead of falling back to favourites — a wrong-anime match is worse
-    than no match (it once returned Akame ga Kill!'s Susanoo for a Kusunoki
-    question).
-    """
-    if not candidates:
-        return None
-    lowered = name.strip().lower()
-    exact = [c for c in candidates if (c["name"]["full"] or "").lower() == lowered]
-    pool = exact or candidates
-    if anime_hint:
-        hint = anime_hint.lower()
-        for c in pool:
-            for edge in (c.get("media") or {}).get("edges", []):
-                node = edge.get("node") or {}
-                titles = node.get("title") or {}
-                blob = " ".join(str(titles.get(k) or "") for k in ("romaji", "english", "native"))
-                if hint in blob.lower():
-                    return c
-        return None
-    return max(pool, key=lambda c: c.get("favourites") or 0)
-
-
-def vas_for_character(char, lang="JAPANESE"):
-    seen, vas = set(), []
-    for edge in (char.get("media") or {}).get("edges", []):
-        actors = edge.get("voiceActors") or []
-        if lang != "JAPANESE":
-            continue  # only Japanese edges were fetched; other langs need another query
-        for va in actors:
-            if va["id"] not in seen:
-                seen.add(va["id"])
-                vas.append({"anilist_id": va["id"],
-                            "name": va["name"]["full"],
-                            "name_kanji": va["name"].get("native")})
-    return vas
-
-
-def notable_roles(staff_id, va_anilist_id, limit=8):
-    staff = graphql(STAFF_BASIC, {"id": staff_id})["Staff"]
-    char_nodes = (staff.get("characters") or {}).get("nodes", [])
-    # Batch-resolve media edges for the top characters in one aliased query.
-    wanted = char_nodes[: max(limit * 2, 12)]
-    parts, variables = [], {}
-    for i, c in enumerate(wanted):
-        alias = f"c{i}"
-        variables[alias] = c["id"]
-        parts.append(CHAR_MEDIA_TMPL.format(alias=alias, cid="$" + alias))
-    sig = ", ".join(f"${a}: Int" for a in variables)
-    batch = graphql("query (%s) { %s }" % (sig, " ".join(parts)), variables)
-    roles = []
-    # Collect more than `limit` so the known-anime sort below has candidates;
-    # truncation to `limit` happens after sorting.
-    collect_cap = max(limit * 2, 12)
-    for c in wanted:
-        alias = next(a for a, cid in variables.items() if cid == c["id"])
-        char = batch.get(alias)
-        if not char:
-            continue
-        for edge in (char.get("media") or {}).get("edges", []):
-            actor_ids = {a["id"] for a in (edge.get("voiceActors") or [])}
-            if va_anilist_id not in actor_ids:
-                continue
-            node = edge.get("node") or {}
-            titles = node.get("title") or {}
-            roles.append({
-                "character": char["name"]["full"],
-                "anime": titles.get("english") or titles.get("romaji"),
-                "_romaji": titles.get("romaji"),
-                "anime_mal_url": (f"https://myanimelist.net/anime/{node['idMal']}"
-                                  if node.get("idMal") else None),
-            })
-            break  # one anime per character
-        if len(roles) >= collect_cap:
-            break
-    # Flag roles from the user's known anime (config.json, local-only) and
-    # surface them first, ordered by the list's priority (top of the list =
-    # highest). The rest of the list still covers other titles.
-    # Sort known-first BEFORE truncating so a known-anime role never gets cut.
-    known = load_known_anime()
-    for r in roles:
-        rank = known_rank([r.get("anime"), r.get("_romaji")], known)
-        r["known_anime"] = rank is not None
-        r["_rank"] = rank if rank is not None else 0
-        del r["_romaji"]
-    roles.sort(key=lambda r: (not r["known_anime"], r["_rank"]))
-    for r in roles:
-        del r["_rank"]
-    return roles[:limit], staff
-
-
-def search_characters_paged(name, max_pages=3):
-    """Character search with pagination (AniList search returns 10/page)."""
-    candidates = []
-    for page in range(1, max_pages + 1):
-        data = graphql(CHAR_SEARCH, {"q": name, "page": page})
-        page_data = data["Page"]
-        candidates.extend(page_data["characters"])
-        if not page_data["pageInfo"]["hasNextPage"]:
-            break
-    return candidates
-
-
-ANIME_SEARCH = """
-query ($q: String) {
-  Page(perPage: 10) {
-    media(search: $q, type: ANIME) {
-      id idMal title { romaji english native }
-    }
-  }
-}
-"""
-
-ANIME_CAST = """
-query ($id: Int) {
-  Media(id: $id) {
-    id idMal title { romaji english native }
-    characters(sort: ROLE, perPage: 50) {
-      edges {
-        role
-        voiceActors(language: JAPANESE) { id name { full native } }
-        node { id name { full native } }
-      }
-    }
-  }
-}
-"""
-
-
-def find_anime(title):
-    """Search AniList for an anime; prefer an exact title match."""
-    results = graphql(ANIME_SEARCH, {"q": title})["Page"]["media"] or []
-    if not results:
-        return None
-    lowered = title.strip().lower()
-    for m in results:
-        titles = m.get("title") or {}
-        for key in ("romaji", "english", "native"):
-            if (titles.get(key) or "").lower() == lowered:
-                return m
-    return results[0]
-
-
-def anime_cast(media_id):
-    return graphql(ANIME_CAST, {"id": media_id})["Media"]
-
-
-def va_result(va, lang, roles_limit):
-    """Shared VA result shape: MAL link + notable roles."""
-    mal_url = mal_people_url(va["name"])
-    roles, _ = notable_roles(va["anilist_id"], va["anilist_id"], roles_limit)
-    return {
-        "name": va["name"],
-        "name_kanji": va["name_kanji"],
-        "language": lang,
-        "mal_url": mal_url,
-        "notable_roles": roles,
-    }
-
-
-def character_via_anime(anime_title, character_name, lang, roles_limit):
-    """Anime-first lookup: resolve the anime, scan its full cast for the
-    character. Catches characters the global character search misses
-    (e.g. Susanoo in Kusunoki's Garden of Gods, absent from AniList's
-    character index but present in the media's cast)."""
-    anime = find_anime(anime_title)
-    if not anime:
-        return None, None
-    cast = anime_cast(anime["id"])
-    lowered = character_name.strip().lower()
-    for edge in (cast.get("characters") or {}).get("edges", []):
-        node = edge.get("node") or {}
-        if (node.get("name", {}).get("full") or "").lower() != lowered:
-            continue
-        vas = [{
-            "anilist_id": v["id"],
-            "name": v["name"]["full"],
-            "name_kanji": v["name"].get("native"),
-        } for v in (edge.get("voiceActors") or [])]
-        titles = anime.get("title") or {}
-        return {
-            "character": node["name"]["full"],
-            "character_kanji": node["name"].get("native"),
-            "anime": titles.get("english") or titles.get("romaji"),
-            "anime_mal_url": (f"https://myanimelist.net/anime/{anime['idMal']}"
-                              if anime.get("idMal") else None),
-            "voice_actors": [va_result(va, lang, roles_limit) for va in vas],
-        }, anime
-    return None, anime
-
-
-def cmd_character(args):
-    try:
-        return _cmd_character_anilist(args)
-    except Exception as e:
-        print(f"# AniList unavailable ({type(e).__name__}); falling back to MAL scrape",
-              file=sys.stderr)
-        return cmd_character_mal(args)
-
-
-def _cmd_character_anilist(args):
-    lang = LANG_CODES.get(args.lang.lower(), "JAPANESE")
-    candidates = search_characters_paged(args.name)
-    char = pick_character(args.name, candidates, args.anime)
-    if not char:
-        # Anime-first fallback: scan the anime's full cast. Catches characters
-        # missing from AniList's character search index.
-        if args.anime:
-            result, _ = character_via_anime(args.anime, args.name, args.lang, args.roles)
-            if result:
-                print(json.dumps(result, ensure_ascii=False, indent=2))
-                return 0
-        hint = f" in {args.anime!r}" if args.anime else ""
-        print(json.dumps({"error": f"no character {args.name!r}{hint} found"}))
-        return 1
-    result = {
-        "character": char["name"]["full"],
-        "character_kanji": char["name"].get("native"),
-        "voice_actors": [],
-    }
-    for va in vas_for_character(char, lang):
-        result["voice_actors"].append(va_result(va, args.lang, args.roles))
+    if kanji:
+        result["name_kanji"] = kanji
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
 def cmd_anime(args):
-    lang = LANG_CODES.get(args.lang.lower(), "JAPANESE")
-    anime = find_anime(args.name)
+    """Anime -> full cast with VAs via MAL scrape."""
+    wanted = args.lang or "Japanese"
+    anime = mal_anime_search(args.name)
     if not anime:
-        print(json.dumps({"error": f"no anime found for {args.name!r}"}))
+        print(json.dumps({"error": f"no anime found for {args.name!r} (mal)"}))
         return 1
-    cast = anime_cast(anime["id"])
-    titles = (cast.get("title") or {})
-    result = {
-        "anime": titles.get("english") or titles.get("romaji"),
-        "anime_mal_url": (f"https://myanimelist.net/anime/{cast['idMal']}"
-                          if cast.get("idMal") else None),
-        "characters": [],
-    }
-    for edge in (cast.get("characters") or {}).get("edges", []):
-        node = edge.get("node") or {}
-        if args.character and (node.get("name", {}).get("full") or "").lower() != args.character.strip().lower():
-            continue
-        if args.role and (edge.get("role") or "").upper() != args.role.upper():
-            continue
-        entry = {
-            "character": node["name"]["full"],
-            "character_kanji": node["name"].get("native"),
-            "role": edge.get("role"),
-            "voice_actors": [],
-        }
-        for v in (edge.get("voiceActors") or []):
-            va = {"anilist_id": v["id"], "name": v["name"]["full"],
-                  "name_kanji": v["name"].get("native")}
-            entry["voice_actors"].append(va_result(va, args.lang, args.roles))
-        result["characters"].append(entry)
-        if len(result["characters"]) >= args.limit:
-            break
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
-
-
-def cmd_person(args):
-    try:
-        return _cmd_person_anilist(args)
-    except Exception as e:
-        print(f"# AniList unavailable ({type(e).__name__}); falling back to MAL scrape",
-              file=sys.stderr)
-        return cmd_person_mal(args)
-
-
-def _cmd_person_anilist(args):
-    # Reuse the character search path is wrong here; do a staff search instead.
-    data = graphql("""
-query ($q: String) {
-  Page(perPage: 10) {
-    staff(search: $q) {
-      id name { full native } languageV2 favourites
-    }
-  }
-}""", {"q": args.name})
-    people = data["Page"]["staff"] or []
-    if not people:
-        print(json.dumps({"error": f"no person found for {args.name!r}"}))
-        return 1
-    lowered = args.name.strip().lower()
-    person = next((p for p in people if (p["name"]["full"] or "").lower() == lowered),
-                  max(people, key=lambda p: p.get("favourites") or 0))
-    roles, staff = notable_roles(person["id"], person["id"], args.roles)
-    result = {
-        "name": staff["name"]["full"],
-        "name_kanji": staff["name"].get("native"),
-        "languages": staff.get("languageV2"),
-        "anilist_url": staff.get("siteUrl"),
-        "mal_url": mal_people_url(staff["name"]["full"]),
-        "notable_roles": roles,
-    }
+    cast = mal_anime_cast(anime["id"])
+    if args.character:
+        query = normalize(args.character)
+        cast = [c for c in cast
+                if normalize(c["character"]) == query]
+        if not cast:
+            print(json.dumps(
+                {"error": f"no character {args.character!r} in {anime['name']!r} (mal)"}))
+            return 1
+    if args.role:
+        cast = [c for c in cast if (c.get("role") or "").upper() == args.role.upper()]
+    result = {"anime": anime["name"],
+              "anime_mal_url": anime["url"],
+              "source": "mal-scrape",
+              "characters": []}
+    for entry in cast[:args.limit]:
+        actors = []
+        seen = set()
+        for v in entry["voice_actors"]:
+            if not _lang_match(v["language"], wanted):
+                continue
+            if v["mal_url"] in seen:
+                continue
+            seen.add(v["mal_url"])
+            actors.append(va_result(v["name"], v["mal_url"],
+                                    v["language"] or wanted, args.roles))
+        result["characters"].append({
+            "character": entry["character"],
+            "character_mal_url": entry["character_mal_url"],
+            "role": entry["role"],
+            "voice_actors": actors,
+        })
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Anime voice-actor lookups (AniList + MAL links).")
+    ap = argparse.ArgumentParser(
+        description="Anime voice-actor lookups via MyAnimeList HTML scraping.")
     sub = ap.add_subparsers(dest="mode", required=True)
 
     c = sub.add_parser("character", help="find a character's voice actor(s)")
@@ -633,11 +627,15 @@ def main(argv=None):
     a.add_argument("--limit", type=int, default=20, help="max characters to list")
 
     args = ap.parse_args(argv)
-    if args.mode == "character":
-        return cmd_character(args)
-    if args.mode == "anime":
-        return cmd_anime(args)
-    return cmd_person(args)
+    try:
+        if args.mode == "character":
+            return cmd_character(args)
+        if args.mode == "anime":
+            return cmd_anime(args)
+        return cmd_person(args)
+    except (OSError, ValueError) as e:
+        print(json.dumps({"error": f"MAL request failed: {e}"}))
+        return 1
 
 
 if __name__ == "__main__":
